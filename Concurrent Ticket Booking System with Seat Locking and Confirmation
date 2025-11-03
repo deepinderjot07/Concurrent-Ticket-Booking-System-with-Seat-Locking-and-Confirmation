@@ -1,0 +1,147 @@
+ticket-booking-system/
+│
+├── server.js
+├── models/
+│   └── Seat.js
+├── routes/
+│   └── bookingRoutes.js
+└── package.json
+npm init -y
+npm install express mongoose
+const mongoose = require('mongoose');
+
+const seatSchema = new mongoose.Schema({
+  seatNumber: { type: String, required: true, unique: true },
+  isBooked: { type: Boolean, default: false },
+  isLocked: { type: Boolean, default: false },
+  lockedAt: { type: Date },
+  user: { type: String, default: null }
+});
+
+module.exports = mongoose.model('Seat', seatSchema);
+const express = require('express');
+const router = express.Router();
+const mongoose = require('mongoose');
+const Seat = require('../models/Seat');
+
+// Utility: auto-unlock seats older than 2 mins
+async function releaseExpiredLocks() {
+  const expiry = new Date(Date.now() - 2 * 60 * 1000); // 2 mins
+  await Seat.updateMany(
+    { isLocked: true, lockedAt: { $lt: expiry } },
+    { $set: { isLocked: false, lockedAt: null, user: null } }
+  );
+}
+
+// ✅ Lock a seat (temporary hold)
+router.post('/lock/:seatNumber', async (req, res) => {
+  await releaseExpiredLocks();
+  const { user } = req.body;
+
+  try {
+    const seat = await Seat.findOne({ seatNumber: req.params.seatNumber });
+    if (!seat) return res.status(404).json({ message: 'Seat not found' });
+    if (seat.isBooked) return res.status(400).json({ message: 'Seat already booked' });
+    if (seat.isLocked) return res.status(400).json({ message: 'Seat currently locked by another user' });
+
+    seat.isLocked = true;
+    seat.lockedAt = new Date();
+    seat.user = user;
+    await seat.save();
+
+    res.json({ message: 'Seat locked successfully for 2 minutes', seat });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ✅ Confirm booking (uses MongoDB transaction)
+router.post('/confirm/:seatNumber', async (req, res) => {
+  const session = await mongoose.startSession();
+  session.startTransaction();
+
+  try {
+    const seat = await Seat.findOne({ seatNumber: req.params.seatNumber }).session(session);
+    if (!seat) throw new Error('Seat not found');
+    if (seat.isBooked) throw new Error('Seat already booked');
+    if (!seat.isLocked) throw new Error('Seat not locked');
+
+    const lockExpired = new Date(Date.now() - 2 * 60 * 1000);
+    if (seat.lockedAt < lockExpired) throw new Error('Seat lock expired');
+
+    seat.isBooked = true;
+    seat.isLocked = false;
+    seat.user = req.body.user;
+    await seat.save({ session });
+
+    await session.commitTransaction();
+    session.endSession();
+
+    res.json({ message: 'Seat booked successfully!', seat });
+  } catch (error) {
+    await session.abortTransaction();
+    session.endSession();
+    res.status(400).json({ error: error.message });
+  }
+});
+
+// 🧹 Release (cancel) seat lock manually
+router.post('/release/:seatNumber', async (req, res) => {
+  try {
+    const seat = await Seat.findOne({ seatNumber: req.params.seatNumber });
+    if (!seat) return res.status(404).json({ message: 'Seat not found' });
+    if (!seat.isLocked) return res.status(400).json({ message: 'Seat is not locked' });
+
+    seat.isLocked = false;
+    seat.lockedAt = null;
+    seat.user = null;
+    await seat.save();
+
+    res.json({ message: 'Seat lock released successfully', seat });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// 🪑 Get all seats (for UI)
+router.get('/', async (req, res) => {
+  await releaseExpiredLocks();
+  const seats = await Seat.find();
+  res.json(seats);
+});
+const express = require('express');
+const mongoose = require('mongoose');
+const bookingRoutes = require('./routes/bookingRoutes');
+
+const app = express();
+app.use(express.json());
+
+// MongoDB Connection
+mongoose.connect('mongodb://127.0.0.1:27017/ticketBookingDB', {
+  useNewUrlParser: true,
+  useUnifiedTopology: true,
+})
+.then(() => console.log('✅ MongoDB Connected'))
+.catch(err => console.error('❌ Connection Error:', err));
+
+// Routes
+app.use('/api/seats', bookingRoutes);
+
+// Start Server
+const PORT = 5000;
+app.listen(PORT, () => console.log(`🚀 Server running on port ${PORT}`));
+const mongoose = require('mongoose');
+const Seat = require('./models/Seat');
+
+mongoose.connect('mongodb://127.0.0.1:27017/ticketBookingDB')
+  .then(async () => {
+    await Seat.deleteMany();
+    const seats = [];
+    for (let i = 1; i <= 10; i++) {
+      seats.push({ seatNumber: `A${i}` });
+    }
+    await Seat.insertMany(seats);
+    console.log('✅ Seats created');
+    process.exit();
+  });
+node seed.js
